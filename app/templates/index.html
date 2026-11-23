@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Kubernetes 本地卷调度演练</title>
+  <title>Kubernetes 本地卷调度与在线扩容演练</title>
   <style>
-    :root { --border: #d0d7de; --bg: #f6f8fa; --ok: #1a7f37; --err: #cf222e; }
+    :root { --border: #d0d7de; --bg: #f6f8fa; --ok: #1a7f37; --err: #cf222e; --warn: #9a6700; }
     * { box-sizing: border-box; }
     body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
            margin: 0; padding: 24px; background: var(--bg); color: #1f2328; }
@@ -16,14 +16,16 @@
     .card { background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 16px; }
     .card.full { grid-column: 1 / -1; }
     label { display: block; font-size: 13px; font-weight: 600; margin: 8px 0 4px; }
-    input[type=text], input[type=number] {
+    input[type=text], input[type=number], select {
       width: 100%; padding: 7px 10px; border: 1px solid var(--border);
-      border-radius: 6px; font-size: 14px; }
+      border-radius: 6px; font-size: 14px; background: #fff; }
     .hint { font-size: 12px; color: #57606a; margin-top: 3px; }
     button { margin-top: 12px; padding: 8px 16px; border: 0; border-radius: 6px;
              background: #0969da; color: #fff; font-size: 14px; cursor: pointer; }
     button:hover { background: #0860c4; }
     button.danger { background: #cf222e; }
+    button.warn { background: #bf8700; }
+    button.mini { margin: 2px 4px 2px 0; padding: 4px 10px; font-size: 12px; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
     th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
     th { background: var(--bg); font-weight: 600; white-space: nowrap; }
@@ -31,6 +33,7 @@
     .tag.node { background: #ddf4ff; color: #0969da; }
     .tag.ok { background: #dafbe1; color: var(--ok); }
     .tag.fail { background: #ffebe9; color: var(--err); }
+    .tag.pending { background: #fff8c5; color: var(--warn); }
     .flash { padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; font-size: 13px;
              white-space: pre-wrap; word-break: break-all; }
     .flash.success { background: #dafbe1; border: 1px solid #aceebb; color: var(--ok); }
@@ -38,11 +41,12 @@
     .muted { color: #57606a; }
     .empty { color: #8c959f; font-size: 13px; padding: 8px 0; }
     form.inline { display: inline; }
+    .num { font-variant-numeric: tabular-nums; }
   </style>
 </head>
 <body>
-  <h1>Kubernetes 本地卷调度演练</h1>
-  <div class="sub">Flask + SQLite ｜ 本地 PV 带节点与容量，PVC 带申请容量 ｜ 调度事务 BEGIN IMMEDIATE + UNIQUE 约束防并发重复绑定 ｜ 容量单位 GiB</div>
+  <h1>Kubernetes 本地卷调度与在线扩容演练</h1>
+  <div class="sub">Flask + SQLite ｜ 盘池余量 = 登记总量 − 节点全部 PV 容量（录入与扩容共用，BEGIN IMMEDIATE 串行化防超额）｜ 文件系统容量自首次扩容前的 PV 容量起算、只增不减 ｜ 容量单位 GiB</div>
 
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for category, message in messages %}
@@ -51,15 +55,28 @@
   {% endwith %}
 
   <div class="grid">
+    <!-- 盘池登记 -->
+    <div class="card">
+      <h2>① 登记节点共享盘池总量</h2>
+      <form method="post" action="{{ url_for('register_pool') }}">
+        <label>节点名称</label>
+        <input type="text" name="node" placeholder="如 node-a" required>
+        <label>盘池总量（GiB，须覆盖该节点全部 PV 已划出容量）</label>
+        <input type="number" name="total_gib" min="1" step="1" placeholder="如 100" required>
+        <div class="hint">同节点重复登记即更新总量；不足以覆盖已划出容量时会被拒绝。</div>
+        <button type="submit">登记 / 更新盘池</button>
+      </form>
+    </div>
+
     <!-- 录入 PV -->
     <div class="card">
-      <h2>① 录入本地 PV（带节点）</h2>
+      <h2>② 录入本地 PV（带节点）</h2>
       <form method="post" action="{{ url_for('create_pv') }}">
         <label>PV 名称</label>
         <input type="text" name="name" placeholder="如 pv-node-a-1" required>
         <label>所在节点</label>
         <input type="text" name="node" placeholder="如 node-a" required>
-        <label>容量（GiB）</label>
+        <label>容量（GiB，节点已登记盘池时占用盘池余量）</label>
         <input type="number" name="capacity_gib" min="1" step="1" placeholder="如 10" required>
         <button type="submit">添加 PV</button>
       </form>
@@ -67,7 +84,7 @@
 
     <!-- 录入 PVC -->
     <div class="card">
-      <h2>② 录入待用 PVC</h2>
+      <h2>③ 录入待用 PVC</h2>
       <form method="post" action="{{ url_for('create_pvc') }}">
         <label>PVC 名称</label>
         <input type="text" name="name" placeholder="如 pvc-data-1" required>
@@ -79,7 +96,7 @@
 
     <!-- Pod 调度 -->
     <div class="card">
-      <h2>③ 为 Pod 提交调度</h2>
+      <h2>④ 为 Pod 提交调度</h2>
       <form method="post" action="{{ url_for('schedule') }}">
         <label>Pod 名称</label>
         <input type="text" name="pod_name" placeholder="如 web-0">
@@ -102,14 +119,75 @@
       </form>
     </div>
 
+    <!-- 在线扩容 -->
+    <div class="card full">
+      <h2>⑤ 已绑定 PV 在线扩容申请</h2>
+      <form method="post" action="{{ url_for('create_expand_order') }}">
+        <div style="display:grid; grid-template-columns: 2fr 1fr auto; gap:12px; align-items:end">
+          <div>
+            <label>选择已绑定的 PV</label>
+            <select name="pv_name" required>
+              {% set bound_map = {} %}
+              {% for b in bindings %}{% set _ = bound_map.update({b.pv_id: b}) %}{% endfor %}
+              {% set bound_options = [] %}
+              {% if pvs %}
+                {% for pv in pvs %}
+                  {% if pv.id in bound_map %}
+                    <option value="{{ pv.name }}">{{ pv.name }}（节点 {{ pv.node }}，
+                      卷 {{ pv.capacity_gib }} GiB / 文件系统 {{ pv.fs_gib }} GiB，
+                      绑定 {{ bound_map[pv.id].pvc_name }}）</option>
+                  {% endif %}
+                {% endfor %}
+              {% endif %}
+              {% if not bound_map %}
+                <option value="" disabled selected>暂无已绑定 PV，请先完成调度绑定</option>
+              {% endif %}
+            </select>
+          </div>
+          <div>
+            <label>目标容量（GiB，须 &gt; 当前卷容量）</label>
+            <input type="number" name="target_gib" min="1" step="1" required>
+          </div>
+          <div>
+            <button type="submit">划出余量并生成扩容单</button>
+          </div>
+        </div>
+        <div class="hint">余量足够：立即从节点盘池划出差额、卷容量抬升并生成待确认扩容单；
+          余量不足：整笔拒绝、不划空间、不出单。等待文件系统扩容期间可继续申请加大卷容量。</div>
+      </form>
+    </div>
+
     <!-- 清空 -->
     <div class="card">
-      <h2>④ 重置演练数据</h2>
-      <p class="hint">清空全部 PV、PVC、绑定关系与调度记录，恢复初始空库（不可恢复）。</p>
+      <h2>⑥ 重置演练数据</h2>
+      <p class="hint">清空全部盘池、PV、PVC、绑定关系、扩容单与调度记录，恢复初始空库（不可恢复）。</p>
       <form method="post" action="{{ url_for('reset') }}" class="inline"
             onsubmit="return confirm('确认清空全部演练数据？');">
         <button type="submit" class="danger">清空重置</button>
       </form>
+    </div>
+
+    <!-- 盘池清单 -->
+    <div class="card full">
+      <h2>节点共享盘池（共 {{ pools|length }} 个）</h2>
+      {% if pools %}
+      <table>
+        <thead><tr><th>节点</th><th>登记总量 (GiB)</th><th>已划出 (GiB)</th>
+          <th>盘池余量 (GiB)</th><th>节点 PV 数</th><th>更新时间</th></tr></thead>
+        <tbody>
+          {% for p in pools %}
+          <tr>
+            <td><span class="tag node">{{ p.node }}</span></td>
+            <td class="num">{{ p.total_gib }}</td>
+            <td class="num">{{ p.used_gib }}</td>
+            <td class="num"><strong>{{ p.free_gib }}</strong></td>
+            <td class="num">{{ p.pv_count }}</td>
+            <td>{{ p.updated_at }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="empty">暂无盘池登记。</div>{% endif %}
     </div>
 
     <!-- PV 列表 -->
@@ -117,7 +195,8 @@
       <h2>本地 PV 清单（共 {{ pvs|length }} 个）</h2>
       {% if pvs %}
       <table>
-        <thead><tr><th>PV</th><th>节点</th><th>容量 (GiB)</th><th>状态</th><th>绑定的 PVC</th></tr></thead>
+        <thead><tr><th>PV</th><th>节点</th><th>卷容量 (GiB)</th><th>文件系统容量 (GiB)</th>
+          <th>盘池余量 (GiB)</th><th>状态</th><th>绑定的 PVC</th></tr></thead>
         <tbody>
           {% set bound_pv = {} %}
           {% for b in bindings %}{% set _ = bound_pv.update({b.pv_id: b}) %}{% endfor %}
@@ -125,7 +204,16 @@
           <tr>
             <td>{{ pv.name }}</td>
             <td><span class="tag node">{{ pv.node }}</span></td>
-            <td>{{ pv.capacity_gib }}</td>
+            <td class="num">{{ pv.capacity_gib }}</td>
+            <td class="num">{{ pv.fs_gib }}
+              {% if pv.fs_gib < pv.capacity_gib %}
+                <span class="tag pending">待扩容 {{ pv.capacity_gib - pv.fs_gib }} GiB</span>
+              {% endif %}
+            </td>
+            <td class="num">
+              {% if pv.node in pool_by_node %}{{ pool_by_node[pv.node].free_gib }}
+              {% else %}<span class="muted">未登记盘池</span>{% endif %}
+            </td>
             <td>
               {% if pv.id in bound_pv %}<span class="tag fail">已占用</span>
               {% else %}<span class="tag ok">空闲</span>{% endif %}
@@ -150,7 +238,7 @@
           {% for pvc in pvcs %}
           <tr>
             <td>{{ pvc.name }}</td>
-            <td>{{ pvc.request_gib }}</td>
+            <td class="num">{{ pvc.request_gib }}</td>
             <td>
               {% if pvc.id in bound_pvc %}<span class="tag fail">已绑定</span>
               {% else %}<span class="tag ok">待绑定</span>{% endif %}
@@ -164,20 +252,70 @@
       {% else %}<div class="empty">暂无 PVC。</div>{% endif %}
     </div>
 
+    <!-- 扩容单 -->
+    <div class="card full">
+      <h2>在线扩容单（最近 50 条，重启后仍可续办）</h2>
+      {% if orders %}
+      <table>
+        <thead><tr><th>单号</th><th>PV</th><th>节点</th><th>PVC</th><th>提单时容量</th>
+          <th>目标 (GiB)</th><th>划出 (GiB)</th><th>当前卷/文件系统 (GiB)</th>
+          <th>状态</th><th>上报结论</th><th>提单时间</th><th>上报时间</th><th>模拟操作</th></tr></thead>
+        <tbody>
+          {% for o in orders %}
+          <tr>
+            <td class="num">#{{ o.id }}</td>
+            <td>{{ o.pv_name }}</td>
+            <td><span class="tag node">{{ o.pv_node }}</span></td>
+            <td>{{ o.pvc_name }}</td>
+            <td class="num">{{ o.from_gib }}</td>
+            <td class="num">{{ o.target_gib }}</td>
+            <td class="num">{{ o.delta_gib }}</td>
+            <td class="num">{{ o.capacity_gib }} / {{ o.fs_gib }}</td>
+            <td>
+              {% if o.status == 'succeeded' %}<span class="tag ok">已成功</span>
+              {% elif o.status == 'failed' %}<span class="tag fail">失败待补做</span>
+              {% else %}<span class="tag pending">等待文件系统扩容</span>{% endif %}
+            </td>
+            <td>{{ o.result_message or '—' }}</td>
+            <td>{{ o.created_at }}</td>
+            <td>{{ o.reported_at or '—' }}</td>
+            <td>
+              {% if o.status != 'succeeded' %}
+              <form method="post" action="{{ url_for('report_expand', order_id=o.id) }}"
+                    class="inline">
+                <input type="hidden" name="outcome" value="success">
+                <button type="submit" class="mini ok">模拟成功</button>
+              </form>
+              <form method="post" action="{{ url_for('report_expand', order_id=o.id) }}"
+                    class="inline">
+                <input type="hidden" name="outcome" value="failure">
+                <button type="submit" class="mini danger">模拟失败</button>
+              </form>
+              {% else %}<span class="muted">已闭环</span>{% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}<div class="empty">暂无扩容单。</div>{% endif %}
+    </div>
+
     <!-- 绑定关系 -->
     <div class="card full">
       <h2>当前绑定关系（共 {{ bindings|length }} 条）</h2>
       {% if bindings %}
       <table>
-        <thead><tr><th>#</th><th>PVC</th><th>申请 (GiB)</th><th>PV</th><th>卷容量 (GiB)</th><th>节点</th><th>来源调度 #</th><th>绑定时间</th></tr></thead>
+        <thead><tr><th>#</th><th>PVC</th><th>申请 (GiB)</th><th>PV</th><th>卷容量 (GiB)</th>
+          <th>文件系统 (GiB)</th><th>节点</th><th>来源调度 #</th><th>绑定时间</th></tr></thead>
         <tbody>
           {% for b in bindings %}
           <tr>
             <td>{{ b.id }}</td>
             <td>{{ b.pvc_name }}</td>
-            <td>{{ b.request_gib }}</td>
+            <td class="num">{{ b.request_gib }}</td>
             <td>{{ b.pv_name }}</td>
-            <td>{{ b.capacity_gib }}</td>
+            <td class="num">{{ b.capacity_gib }}</td>
+            <td class="num">{{ b.fs_gib }}</td>
             <td><span class="tag node">{{ b.pv_node }}</span></td>
             <td>{{ b.run_id }}</td>
             <td>{{ b.created_at }}</td>
